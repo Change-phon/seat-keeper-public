@@ -1005,6 +1005,11 @@ class App(tk.Tk):
         self.q.put(("engine_done", None))
 
     def _schedule_cancel_today(self, cfg: Dict[str, Any]) -> None:
+        if self._cancel_today_timer is not None:
+            try:
+                self._cancel_today_timer.cancel()
+            except Exception:
+                pass
         self._cancel_today_timer = None
         if not cfg.get("cancel_today") or cfg.get("dry_run"):
             return
