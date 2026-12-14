@@ -38,6 +38,7 @@ class App(tk.Tk):
         self.logged_in = False
         self.permanent_job = None
         self.next_run_ts: float = 0.0
+        self._cancel_today_timer = None
         self.seatmap_win = None
         self._open_map_after_login = False
         self._open_reserves_after_login = False
@@ -292,9 +293,14 @@ class App(tk.Tk):
         ttk.Checkbutton(perm, text="深色模式", variable=self.var_dark,
                         command=self._toggle_theme).grid(row=2, column=6, columnspan=2,
                                                          sticky="w", pady=(4, 0))
+        self.var_cancel_today = tk.BooleanVar(value=bool(self.cfg.get("cancel_today", False)))
+        ttk.Checkbutton(perm, text="预约前释放当天已有预约（释放当天名额）",
+                        variable=self.var_cancel_today,
+                        command=self._toggle_cancel_today).grid(row=3, column=0, columnspan=6,
+                                                                sticky="w", pady=(4, 0))
         self.var_next = tk.StringVar(value="")
         ttk.Label(perm, textvariable=self.var_next, style="Hint.TLabel").grid(
-            row=3, column=0, columnspan=8, sticky="w", pady=(4, 0))
+            row=4, column=0, columnspan=8, sticky="w", pady=(4, 0))
 
         # 按钮
         bar = ttk.Frame(root)
@@ -519,6 +525,7 @@ class App(tk.Tk):
             "lead_seconds": int(float(self.var_lead.get() or 90)),
             "day_offset": 1 if self.var_dayoffset.get() == "次日" else 0,
             "presolve": False,
+            "cancel_today": bool(self.var_cancel_today.get()),
             "permanent": bool(self.var_permanent.get()),
             "background": bool(self.var_background.get()),
             "autostart": bool(self.var_autostart.get()),
@@ -585,6 +592,22 @@ class App(tk.Tk):
     def _toggle_sleep(self) -> None:
         self._apply_sleep_guard()
         self._save(silent=True)
+
+    def _toggle_cancel_today(self) -> None:
+        if self.var_cancel_today.get():
+            ok = messagebox.askyesno(
+                "预约前释放当天预约",
+                "开启后，每次开始抢座前（放号前约 10 秒）会取消【当天】所有未结束的预约，\n"
+                "释放当天名额，然后再预约目标日期。\n\n"
+                "取消后这些当天座位可能被其他人约走；\n"
+                "已结束/已失效的当天预约无法取消，会自动跳过。\n\n"
+                "确认开启？")
+            if not ok:
+                self.var_cancel_today.set(False)
+                return
+        self._save(silent=True)
+        self.log("预约前释放当天预约已开启" if self.var_cancel_today.get()
+                 else "预约前释放当天预约已关闭")
 
     def _toggle_parallel(self) -> None:
         if self.var_parallel.get():
@@ -666,6 +689,12 @@ class App(tk.Tk):
         # 永久运行开启时保留唤醒/自启任务：到点会把程序拉起来
         self._release_power(keep_wake=bool(self.var_permanent.get()))
         try:
+            if self._cancel_today_timer is not None:
+                self._cancel_today_timer.cancel()
+                self._cancel_today_timer = None
+        except Exception:
+            pass
+        try:
             if self.engine:
                 self.engine.stop()
             if self.worker is not None and self.worker.is_alive():
@@ -689,6 +718,12 @@ class App(tk.Tk):
         except Exception:
             keep = False
         self._release_power(keep_wake=keep)
+        try:
+            if self._cancel_today_timer is not None:
+                self._cancel_today_timer.cancel()
+                self._cancel_today_timer = None
+        except Exception:
+            pass
         try:
             self.tray.stop()
         except Exception:
@@ -959,6 +994,7 @@ class App(tk.Tk):
         rel_label = time.strftime("%m-%d %H:%M", time.localtime(rel_ts))
         self.var_target.set(f"预约目标：{target_day}（放号时刻 {rel_label}）")
         self.log(f"预约目标 {target_day}；放号时刻 {rel_label}（浏览器里显示今天，提交时自动切成目标日）")
+        self._schedule_cancel_today(cfg)
         self.btn_start.configure(state="disabled")
         self.btn_stop.configure(state="normal")
         self.worker = threading.Thread(target=self._run_engine, args=(self.engine,), daemon=True)
@@ -968,7 +1004,70 @@ class App(tk.Tk):
         engine.run()
         self.q.put(("engine_done", None))
 
+    def _schedule_cancel_today(self, cfg: Dict[str, Any]) -> None:
+        self._cancel_today_timer = None
+        if not cfg.get("cancel_today") or cfg.get("dry_run"):
+            return
+        cancel_at = self.target_ts - 10.0
+        delay = max(0.0, cancel_at - time.time())
+        self.log(f"⏱ 预约前释放：将在放号前约 {max(0, int(cancel_at - time.time()))} 秒取消当天预约")
+        if delay <= 1.0:
+            self._cancel_today(cfg)
+            return
+        t = threading.Timer(delay, self._cancel_today, args=(cfg,))
+        t.daemon = True
+        self._cancel_today_timer = t
+        t.start()
+
+    def _cancel_today(self, cfg: Dict[str, Any]) -> None:
+        try:
+            offset = self.client.server_offset
+            today = time.strftime("%Y-%m-%d", time.localtime(time.time() + offset))
+            rows = self.client.my_reserves()
+            today_rows = []
+            for r in rows:
+                try:
+                    st = int(r.get("startTime") or 0)
+                    if time.strftime("%Y-%m-%d", time.localtime(st / 1000)) == today:
+                        today_rows.append(r)
+                except Exception:
+                    continue
+            if not today_rows:
+                self.log(f"预约前释放：当天（{today}）没有预约")
+                return
+            done = 0
+            skipped = 0
+            for r in today_rows:
+                seat = core.norm_seat(r.get("seatNum") or "")
+                st = int(r.get("startTime") or 0)
+                et = int(r.get("endTime") or 0)
+                span = (f"{time.strftime('%H:%M', time.localtime(st / 1000))}-"
+                        f"{time.strftime('%H:%M', time.localtime(et / 1000))}")
+                status = r.get("status")
+                if status not in (0, 1, 3):
+                    skipped += 1
+                    self.log(f"预约前释放：当天 {seat} {span} 状态 {status}，跳过")
+                    continue
+                self.log(f"预约前释放：取消当天 {seat} {span}")
+                try:
+                    res = self.client.cancel(int(r.get("id")))
+                    ok = bool(res.get("success")) if isinstance(res, dict) else True
+                    if ok:
+                        done += 1
+                        self.log(f"预约前释放：{seat} {span} 已取消")
+                    else:
+                        self.log(f"预约前释放：{seat} {span} 取消失败："
+                                 f"{res.get('msg') if isinstance(res, dict) else res}")
+                except Exception as e:          # noqa: BLE001
+                    self.log(f"预约前释放：取消 {seat} {span} 失败：{e}")
+            self.log(f"预约前释放完成：取消 {done} 个，跳过 {skipped} 个")
+        except Exception as e:                  # noqa: BLE001
+            self.log(f"预约前释放当天预约失败：{e}")
+
     def _stop(self) -> None:
+        if self._cancel_today_timer is not None:
+            self._cancel_today_timer.cancel()
+            self._cancel_today_timer = None
         if self.engine:
             self.engine.stop()
             self.log("已请求停止本次…" +

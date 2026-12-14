@@ -28,6 +28,7 @@
   "lead_seconds": 90,
   "day_offset": 1,
   "presolve": false,
+  "cancel_today": false,
   "permanent": false,
   "background": true,
   "autostart": false,
