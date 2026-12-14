@@ -6,6 +6,8 @@
   * 纯本地 OpenCV，不依赖任何在线打码服务，滑块图片不上传；
   * 拖完以页面 Vue 实例里的 ``vm.captcha`` 是否拿到 ``validate_`` 令牌为准；
   * 失败自动换图重试，最多 N 次，仍失败就交还人工拖动。
+
+缺口识别思路参考了公开资料（见 README「致谢与参考」），本文件为本地 OpenCV 实现。
 """
 from __future__ import annotations
 

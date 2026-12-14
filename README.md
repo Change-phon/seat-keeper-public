@@ -4,6 +4,8 @@
 
 > 截图使用示例账号/示例自习室/示例数据，不包含任何真实账号信息。
 
+遇到测试问题、适配问题，欢迎到 [Issues](https://github.com/Change-phon/seat-keeper-public/issues) 反馈。
+
 ## 界面预览
 
 ### 主界面
@@ -136,6 +138,29 @@ Python 没装或安装时没勾 Add to PATH。安装 Python 3.10+ 并勾选该�
 - 只计算缺口位置并模拟鼠标拖动，不重放滑块协议、不伪造设备指纹；
 - 浏览器自动化使用 Playwright + 系统 Edge/Chrome；
 - 配置和登录态只保存在本机 `data/` 下，不上传。
+
+## 致谢与参考
+
+滑块的缺口识别/验证码处理在调研和实现时参考了以下公开项目与文章：
+
+- **CSDN：超星学习通登录滑块验证码逆向**（OpenCV 缺口识别思路）  
+  <https://blog.csdn.net/bi__ng/article/details/148828536>
+- **AntiCAP**（多类型验证码识别项目）  
+  <https://github.com/81NewArk/AntiCAP>
+- **Sider_CAPTCHA_Solver**（滑块验证码深度学习方案）  
+  <https://github.com/Tomotsugu-hobby/Sider_CAPTCHA_Solver>
+- **flutter_chaoxing**（超星验证码协议/客户端实现）  
+  <https://pub.dev/packages/flutter_chaoxing>
+
+当前 `seatkeeper/captcha.py` 是本地 OpenCV 模板匹配实现，不直接依赖上述项目的模型或在线服务。如果其中某段代码/思路来自你的项目但未列出，或需要补充作者、仓库、LICENSE，请在 Issues 中指出，我会补上。
+
+## 问题反馈
+
+更多测试问题、适配问题（不同学校、页面结构、浏览器版本、滑块样式等）欢迎在 GitHub Issues 反馈：
+
+<https://github.com/Change-phon/seat-keeper-public/issues>
+
+反馈时请不要上传手机号、密码、Cookie、预约截图；日志和截图请先打码。
 
 ## 文件说明
 
