@@ -1,0 +1,7 @@
+playwright>=1.40
+requests>=2.28
+cryptography>=41
+opencv-python>=4.8
+numpy>=1.24
+pystray>=0.19
+Pillow>=9

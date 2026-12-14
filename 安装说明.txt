@@ -1,0 +1,43 @@
+学习通抢座助手 · 首次安装说明（Windows）
+========================================
+
+1. 先安装 Python 3.10 或更高版本
+   下载：https://www.python.org/downloads/
+   安装时务必勾选 “Add python.exe to PATH”，然后点 Install Now。
+
+2. 解压 ZIP
+   进入包含“启动.bat”的那一层文件夹。
+   GitHub 的 ZIP 解压后可能会多套一层同名文件夹，别进错。
+
+3. 安装依赖
+   双击“安装依赖.bat”，等它显示 [OK] Dependencies installed.（依赖安装完成）。
+   第一次会下载 100 MB 左右，保持网络连接。
+
+4. 启动
+   双击“启动.bat”。
+   批处理里提示是英文，按提示操作即可。
+   不要双击 run.pyw、.pyw 或 .js 文件，否则 Windows 可能用 VS Code 打开并报错。
+
+5. 登录
+   填写自己的学习通手机号和密码 → 点“登录测试” → 保存配置。
+   不要使用别人的账号。
+
+常见错误
+--------
+“Windows 找不到文件 'pythonw'”
+  说明 Python 没装，或者装的时候没勾 Add to PATH。
+  重装 Python 并勾选 Add to PATH，装完关闭所有窗口再试。
+
+“A JavaScript error occurred in the main process”
+  这是 VS Code/Electron 的报错，不是抢座程序。
+  不要用 VS Code 打开这个文件夹，也不要双击 .js/.pyw；
+  只双击“启动.bat”。
+
+“pip 不是内部命令”
+  直接双击“安装依赖.bat”，它会用 python -m pip 安装。
+
+双击 bat 出现一大堆
+  'port' / 'to' / 'honw' / '3.10' 不是内部或外部命令
+  说明这个 bat 被记事本改过，或旧版 1.6.1 的 UTF-8 中文批处理在当前中文 Windows 上解析错乱。
+  请重新下载 1.6.2 的 ZIP，不要用记事本打开/另存 bat，直接双击即可。
+  新版批处理是纯 ASCII + CRLF，不会再出现这种问题。
