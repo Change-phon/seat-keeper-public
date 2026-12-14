@@ -77,6 +77,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "lead_seconds": 90,
     "presolve": False,
     "cancel_today": False,
+    "auto_update": False,
     "permanent": False,
     "background": True,
     "autostart": False,

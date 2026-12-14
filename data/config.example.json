@@ -29,6 +29,7 @@
   "day_offset": 1,
   "presolve": false,
   "cancel_today": false,
+  "auto_update": false,
   "permanent": false,
   "background": true,
   "autostart": false,

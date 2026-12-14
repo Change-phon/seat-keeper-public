@@ -11,7 +11,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Any, Dict, List
 
-from . import core, grab, parallel, power, seatmap, shortcut, startup, theme, tray
+from . import __version__, core, grab, parallel, power, seatmap, shortcut, startup, theme, tray, update
 
 APP_TITLE = "学习通抢座助手"
 
@@ -39,6 +39,7 @@ class App(tk.Tk):
         self.permanent_job = None
         self.next_run_ts: float = 0.0
         self._cancel_today_timer = None
+        self._updating = False
         self.seatmap_win = None
         self._open_map_after_login = False
         self._open_reserves_after_login = False
@@ -64,6 +65,7 @@ class App(tk.Tk):
         self.after(200, self._tick)
         self.after(800, self._restore_permanent)
         self.after(1400, self._ensure_shortcut)
+        self.after(2600, self._auto_update_check)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ------------------------------------------------------------------ 样式
@@ -298,6 +300,10 @@ class App(tk.Tk):
                         variable=self.var_cancel_today,
                         command=self._toggle_cancel_today).grid(row=3, column=0, columnspan=6,
                                                                 sticky="w", pady=(4, 0))
+        self.var_auto_update = tk.BooleanVar(value=bool(self.cfg.get("auto_update", False)))
+        ttk.Checkbutton(perm, text="自动更新", variable=self.var_auto_update,
+                        command=self._toggle_auto_update).grid(row=3, column=6, columnspan=2,
+                                                               sticky="w", pady=(4, 0))
         self.var_next = tk.StringVar(value="")
         ttk.Label(perm, textvariable=self.var_next, style="Hint.TLabel").grid(
             row=4, column=0, columnspan=8, sticky="w", pady=(4, 0))
@@ -313,6 +319,8 @@ class App(tk.Tk):
         ttk.Button(bar, text="▦  座位图", command=self._show_seatmap).pack(side="left", padx=8)
         self.btn_save = ttk.Button(bar, text="保存配置", command=self._save)
         self.btn_save.pack(side="right")
+        ttk.Button(bar, text="检查更新", command=self._check_updates).pack(
+            side="right", padx=(0, 8))
         ttk.Button(bar, text="快捷方式", command=self._create_shortcuts).pack(
             side="right", padx=(0, 8))
 
@@ -399,6 +407,34 @@ class App(tk.Tk):
                         self._start()
                     elif payload == "quit":
                         self._quit()
+                elif kind == "update_available":
+                    rel, auto = payload
+                    if auto:
+                        self._begin_update(rel, True)
+                    elif messagebox.askyesno(
+                            "发现更新",
+                            f"发现新版本 v{rel['version']}（当前 {__version__}）。\n\n"
+                            "是否立即更新？\n"
+                            "更新会下载新代码、自动重启；\n"
+                            "data/config.json 和浏览器登录态会保留。"):
+                        self._begin_update(rel, False)
+                elif kind == "update_result":
+                    failed, text, auto = payload
+                    self.log(text)
+                    if not auto:
+                        if failed:
+                            messagebox.showerror("检查更新", text)
+                        else:
+                            messagebox.showinfo("检查更新", text)
+                elif kind == "update_failed":
+                    text, auto = payload
+                    self._updating = False
+                    self.log(f"更新失败：{text}")
+                    if not auto:
+                        messagebox.showerror("更新失败", text)
+                elif kind == "update_ready":
+                    self.log("更新已准备，程序即将重启…")
+                    self.after(250, self._quit)
         except queue.Empty:
             pass
         self.after(120, self._drain)
@@ -526,6 +562,7 @@ class App(tk.Tk):
             "day_offset": 1 if self.var_dayoffset.get() == "次日" else 0,
             "presolve": False,
             "cancel_today": bool(self.var_cancel_today.get()),
+            "auto_update": bool(self.var_auto_update.get()),
             "permanent": bool(self.var_permanent.get()),
             "background": bool(self.var_background.get()),
             "autostart": bool(self.var_autostart.get()),
@@ -608,6 +645,69 @@ class App(tk.Tk):
         self._save(silent=True)
         self.log("预约前释放当天预约已开启" if self.var_cancel_today.get()
                  else "预约前释放当天预约已关闭")
+
+    def _toggle_auto_update(self) -> None:
+        if self.var_auto_update.get():
+            ok = messagebox.askyesno(
+                "自动更新",
+                "开启后每次启动会检查 GitHub 最新版本；\n"
+                "发现更新会自动下载、替换程序代码并重启。\n"
+                "data/config.json、浏览器登录态和当天预约不会被改动。\n\n"
+                "确认开启？")
+            if not ok:
+                self.var_auto_update.set(False)
+                return
+        self._save(silent=True)
+        self.log("自动更新已开启" if self.var_auto_update.get() else "自动更新已关闭")
+        if self.var_auto_update.get():
+            self.after(150, lambda: self._check_updates(auto=True))
+
+    def _auto_update_check(self) -> None:
+        if self.cfg.get("auto_update") and not self._updating:
+            self._check_updates(auto=True)
+
+    def _check_updates(self, auto: bool = False) -> None:
+        if self._updating:
+            return
+        if (not auto) and self.worker and self.worker.is_alive():
+            messagebox.showwarning("检查更新", "正在抢座中，请先停止再检查更新。")
+            return
+        self.log("正在检查 GitHub 最新版本…")
+
+        def work() -> None:
+            try:
+                rel = update.latest_release()
+                if update.is_newer(rel["version"], __version__):
+                    self.q.put(("update_available", (rel, auto)))
+                else:
+                    self.q.put(("update_result",
+                                 (False, f"当前已是最新版本 {__version__}", auto)))
+            except Exception as e:          # noqa: BLE001
+                self.q.put(("update_result", (True, f"检查更新失败：{e}", auto)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _begin_update(self, rel: Dict[str, Any], auto: bool) -> None:
+        if self._updating:
+            return
+        if self.worker and self.worker.is_alive():
+            if auto:
+                self.log("正在抢座，跳过自动更新")
+            else:
+                messagebox.showwarning("更新", "正在抢座中，请先停止再更新。")
+            return
+        self._updating = True
+        self.log(f"开始下载新版本 v{rel['version']}…")
+
+        def work() -> None:
+            try:
+                root = update.download_release(rel, log=self.log)
+                update.launch_updater(root, minimized=self.start_minimized, log=self.log)
+                self.q.put(("update_ready", None))
+            except Exception as e:          # noqa: BLE001
+                self.q.put(("update_failed", (str(e), auto)))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _toggle_parallel(self) -> None:
         if self.var_parallel.get():
