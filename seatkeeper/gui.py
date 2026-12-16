@@ -219,6 +219,10 @@ class App(tk.Tk):
             row=1, column=1, columnspan=3, sticky="w", padx=(6, 8), pady=(8, 0))
         ttk.Label(tgt, text="按顺序尝试，逗号分隔", style="Hint.TLabel").grid(
             row=2, column=1, columnspan=3, sticky="w", padx=(6, 0))
+        self.var_same_seat = tk.BooleanVar(value=bool(self.cfg.get("same_seat", False)))
+        ttk.Checkbutton(tgt, text="多个时段尽量同一座位",
+                        variable=self.var_same_seat, command=self._save).grid(
+            row=2, column=4, sticky="w")
 
         # 时段
         seg = self._section(root, " 时间段（最多 4 段，单次最长 4 小时，勾选即自动逐段预约） ", 8)
@@ -574,6 +578,7 @@ class App(tk.Tk):
             "presolve": False,
             "cancel_today": bool(self.var_cancel_today.get()),
             "auto_update": bool(self.var_auto_update.get()),
+            "same_seat": bool(self.var_same_seat.get()),
             "permanent": bool(self.var_permanent.get()),
             "background": bool(self.var_background.get()),
             "autostart": bool(self.var_autostart.get()),
@@ -1092,6 +1097,16 @@ class App(tk.Tk):
             self.client.room_info(int(cfg["room_id"]))
         except Exception as e:                  # noqa: BLE001
             self.log(f"同步服务器时间失败（按本地时间）：{e}")
+        offset = self.client.server_offset
+        rel_ts, target_day = grab.compute_target(grab.server_now(offset),
+                                                 cfg["release_time"], cfg["day_offset"])
+        self.target_ts = rel_ts - offset        # 转成本地时间
+        rel_label = time.strftime("%m-%d %H:%M", time.localtime(rel_ts))
+        self.var_target.set(f"预约目标：{target_day}（放号时刻 {rel_label}）")
+        self.log(f"预约目标 {target_day}；放号时刻 {rel_label}（浏览器里显示今天，提交时自动切成目标日）")
+        if not cfg.get("dry_run"):
+            self._preflight_conflicts(cfg, target_day)
+            self._choose_same_seat(cfg, target_day)
         use_parallel = (bool(cfg.get("parallel")) and len(cfg.get("segments") or []) > 1
                         and not (not auto and self.var_test.get()))
         if use_parallel:
@@ -1103,15 +1118,6 @@ class App(tk.Tk):
             self.engine = grab.GrabEngine(
                 cfg, self.log, lambda s, d="": self.q.put(("state", (s, d))),
                 client=self.client, client_ready=self.logged_in)
-        offset = self.client.server_offset
-        rel_ts, target_day = grab.compute_target(grab.server_now(offset),
-                                                 cfg["release_time"], cfg["day_offset"])
-        self.target_ts = rel_ts - offset        # 转成本地时间
-        rel_label = time.strftime("%m-%d %H:%M", time.localtime(rel_ts))
-        self.var_target.set(f"预约目标：{target_day}（放号时刻 {rel_label}）")
-        self.log(f"预约目标 {target_day}；放号时刻 {rel_label}（浏览器里显示今天，提交时自动切成目标日）")
-        if not cfg.get("dry_run"):
-            self._preflight_conflicts(cfg, target_day)
         self._schedule_cancel_today(cfg)
         self.btn_start.configure(state="disabled")
         self.btn_stop.configure(state="normal")
@@ -1400,6 +1406,89 @@ class App(tk.Tk):
                 self.q.put(("notify", "目标日预约数量可能超过 4 次上限"))
         except Exception as e:                  # noqa: BLE001
             self.log(f"预约前冲突检查失败：{e}")
+
+    def _choose_same_seat(self, cfg: Dict[str, Any], target_day: str) -> None:
+        """同一座位模式：优先把最能覆盖全部待约时段的座位放到候选第一位。"""
+        if not cfg.get("same_seat"):
+            return
+        segments = list(cfg.get("segments") or [])
+        if len(segments) < 2:
+            return
+        seats = [core.norm_seat(x) for x in (cfg.get("seats") or []) if str(x).strip()]
+        if not seats:
+            return
+        try:
+            try:
+                y, mo, d = time.strptime(target_day, "%Y-%m-%d")[:3]
+            except Exception:
+                return
+            ranges = []
+            for seg in segments:
+                try:
+                    sh, sm = (int(x) for x in str(seg.get("start") or "").split(":")[:2])
+                    eh, em = (int(x) for x in str(seg.get("end") or "").split(":")[:2])
+                    ss = time.mktime((y, mo, d, sh, sm, 0, 0, 0, -1)) * 1000.0
+                    ee = time.mktime((y, mo, d, eh, em, 0, 0, 0, -1)) * 1000.0
+                    if ee > ss:
+                        ranges.append(((seg.get("start"), seg.get("end")), ss, ee))
+                except Exception:
+                    continue
+            if len(ranges) < 2:
+                return
+            rows = self.client.my_reserves()
+            target_rows = [r for r in rows
+                           if self._date_of(r) == target_day and self._active_reserve(r)]
+            existing_segments = set()
+            for key, ss, ee in ranges:
+                if any(int(r.get("startTime") or 0) < ee and int(r.get("endTime") or 0) > ss
+                       for r in target_rows):
+                    existing_segments.add(key)
+            pending_ranges = [(key, ss, ee) for key, ss, ee in ranges
+                              if key not in existing_segments]
+            if existing_segments:
+                self.log(f"🪑 同一座位模式：目标日已有 {len(existing_segments)} 个时段预约，"
+                         f"只对剩余 {len(pending_ranges)} 个待约时段生效")
+            if len(pending_ranges) < 2:
+                return
+            used = self.client.used_seats(int(cfg["room_id"]), target_day,
+                                          "00:00", "23:59", timeout=10)
+            taken_by_seg: Dict[tuple, set] = {}
+            for key, ss, ee in pending_ranges:
+                taken = set()
+                for r in used:
+                    try:
+                        if int(r.get("startTime") or 0) < ee and int(r.get("endTime") or 0) > ss:
+                            num = core.norm_seat(r.get("seatNum") or "")
+                            if num:
+                                taken.add(num)
+                    except Exception:
+                        continue
+                taken_by_seg[key] = taken
+            coverage = {s: sum(1 for key, _ss, _ee in pending_ranges
+                               if s not in taken_by_seg.get(key, set()))
+                        for s in seats}
+            best = seats[0]
+            best_n = -1
+            for s in seats:
+                if coverage.get(s, 0) > best_n:
+                    best = s
+                    best_n = coverage.get(s, 0)
+            if best_n <= 0:
+                self.log("⚠️ 同一座位模式：待约时段的候选座位都被占用，按普通候选顺序尝试")
+                self.q.put(("notify", "同一座位模式：候选座位都被占用，将按普通顺序尝试"))
+                return
+            cfg["seats"] = [best] + [s for s in seats if s != best]
+            if best_n >= len(pending_ranges):
+                self.log(f"🪑 同一座位模式：{best} 号在 {len(pending_ranges)} 个待约时段都空闲，"
+                         "优先全部使用同一座位")
+            else:
+                self.log(f"⚠️ 同一座位模式：没有座位覆盖全部 {len(pending_ranges)} 个待约时段；"
+                         f"优先 {best} 号（覆盖 {best_n}/{len(pending_ranges)} 段），"
+                         "其余时段可能换座")
+                self.q.put(("notify", f"同一座位模式：{best} 号只覆盖 "
+                                      f"{best_n}/{len(pending_ranges)} 段，其余可能换座"))
+        except Exception as e:                  # noqa: BLE001
+            self.log(f"同一座位模式检查失败，按普通候选顺序：{e}")
 
     def _stop(self) -> None:
         if self._cancel_today_timer is not None:

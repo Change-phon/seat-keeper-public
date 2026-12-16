@@ -56,12 +56,15 @@ class ParallelEngine:
         n = len(segments)
         stagger = float(cfg.get("parallel_stagger", 1.2) or 0)
         rel_stagger = float(cfg.get("parallel_release_stagger", 0.2) or 0)
+        same_seat = bool(cfg.get("same_seat"))
         self.status("running", f"4 路并行准备（{n} 个浏览器）")
         self.log(f"🧵 并行模式：{n} 个时段 / {n} 个浏览器，"
                  f"滑块间隔 {stagger:.1f}s，提交间隔 {rel_stagger:.1f}s")
+        if same_seat:
+            self.log(f"🪑 同一座位模式：各浏览器使用相同候选顺序，优先 {seats[0]}")
 
         for i, seg in enumerate(segments):
-            group = seats[i::n] or [seats[i % len(seats)]]
+            group = seats if same_seat else (seats[i::n] or [seats[i % len(seats)]])
             child_cfg = dict(cfg)
             child_cfg["segments"] = [seg]
             child_cfg["seats"] = group

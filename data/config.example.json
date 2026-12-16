@@ -24,12 +24,13 @@
       "end": "22:00"
     }
   ],
+  "day_offset": 1,
   "release_time": "20:00:00",
   "lead_seconds": 90,
-  "day_offset": 1,
   "presolve": false,
   "cancel_today": false,
   "auto_update": false,
+  "same_seat": false,
   "permanent": false,
   "background": true,
   "autostart": false,
@@ -40,9 +41,10 @@
   "parallel_headless": false,
   "theme": "light",
   "auto_slider": true,
+  "slider_attempts": 3,
   "manual_fallback": false,
-  "retry_interval": 0.35,
-  "max_rounds": 400,
   "segment_seconds": 75,
-  "attempt_seconds": 10
+  "attempt_seconds": 10,
+  "retry_interval": 0.35,
+  "max_rounds": 400
 }
