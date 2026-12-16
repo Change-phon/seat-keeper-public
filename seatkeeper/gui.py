@@ -219,10 +219,18 @@ class App(tk.Tk):
             row=1, column=1, columnspan=3, sticky="w", padx=(6, 8), pady=(8, 0))
         ttk.Label(tgt, text="按顺序尝试，逗号分隔", style="Hint.TLabel").grid(
             row=2, column=1, columnspan=3, sticky="w", padx=(6, 0))
-        self.var_same_seat = tk.BooleanVar(value=bool(self.cfg.get("same_seat", False)))
-        ttk.Checkbutton(tgt, text="多个时段尽量同一座位",
-                        variable=self.var_same_seat, command=self._save).grid(
-            row=2, column=4, sticky="w")
+        mode_labels = {"off": "同座关闭", "best": "尽量同座", "strict": "严格同座"}
+        cur_mode = str(self.cfg.get("same_seat_mode")
+                       or ("best" if self.cfg.get("same_seat") else "off")).lower()
+        if cur_mode not in mode_labels:
+            cur_mode = "off"
+        self.var_same_seat_mode = tk.StringVar(value=mode_labels[cur_mode])
+        self.cmb_same_seat = ttk.Combobox(
+            tgt, textvariable=self.var_same_seat_mode,
+            values=[mode_labels["off"], mode_labels["best"], mode_labels["strict"]],
+            state="readonly", width=10)
+        self.cmb_same_seat.grid(row=2, column=4, sticky="w")
+        self.cmb_same_seat.bind("<<ComboboxSelected>>", lambda _e: self._save(silent=True))
 
         # 时段
         seg = self._section(root, " 时间段（最多 4 段，单次最长 4 小时，勾选即自动逐段预约） ", 8)
@@ -578,7 +586,9 @@ class App(tk.Tk):
             "presolve": False,
             "cancel_today": bool(self.var_cancel_today.get()),
             "auto_update": bool(self.var_auto_update.get()),
-            "same_seat": bool(self.var_same_seat.get()),
+            "same_seat_mode": {"同座关闭": "off", "尽量同座": "best",
+                               "严格同座": "strict"}.get(self.var_same_seat_mode.get(), "off"),
+            "same_seat": self.var_same_seat_mode.get() != "同座关闭",
             "permanent": bool(self.var_permanent.get()),
             "background": bool(self.var_background.get()),
             "autostart": bool(self.var_autostart.get()),
@@ -1409,7 +1419,9 @@ class App(tk.Tk):
 
     def _choose_same_seat(self, cfg: Dict[str, Any], target_day: str) -> None:
         """同一座位模式：优先把最能覆盖全部待约时段的座位放到候选第一位。"""
-        if not cfg.get("same_seat"):
+        mode = str(cfg.get("same_seat_mode")
+                   or ("best" if cfg.get("same_seat") else "off")).lower()
+        if mode not in ("best", "strict"):
             return
         segments = list(cfg.get("segments") or [])
         if len(segments) < 2:
@@ -1473,6 +1485,38 @@ class App(tk.Tk):
                 if coverage.get(s, 0) > best_n:
                     best = s
                     best_n = coverage.get(s, 0)
+            existing_seats = {core.norm_seat(r.get("seatNum") or "") for r in target_rows
+                              if core.norm_seat(r.get("seatNum") or "")}
+            if mode == "strict":
+                # 严格同座：只允许一个座位，不会换座；某段用不了这个座位就少约
+                if len(existing_seats) == 1:
+                    only = next(iter(existing_seats))
+                    if only in coverage:
+                        best = only
+                        best_n = coverage[only]
+                        self.log(f"严格同座：目标日已有预约在 {only} 号，优先沿用该座位")
+                elif len(existing_seats) > 1:
+                    self.log("⚠️ 严格同座：目标日已有多个不同座位的预约，"
+                             "无法让全部最终同座；只保证新约时段同座")
+                cfg["seats"] = [best]
+                if best_n <= 0:
+                    self.log(f"⚠️ 严格同座：{best} 号在这些待约时段都不可用；"
+                             "不换座，可能约不到")
+                    self.q.put(("notify", "严格同座：选定座位不可用，不换座，可能少约"))
+                elif best_n >= len(pending_ranges):
+                    self.log(f"🪑 严格同座：只使用 {best} 号；"
+                             f"覆盖全部 {len(pending_ranges)} 个待约时段，不换座")
+                else:
+                    self.log(f"⚠️ 严格同座：没有座位覆盖全部 {len(pending_ranges)} 个待约时段；"
+                             f"只使用 {best} 号（覆盖 {best_n}/{len(pending_ranges)} 段），"
+                             "未覆盖时段不换座，可能少约")
+                    self.q.put(("notify", f"严格同座：{best} 号只覆盖 "
+                                          f"{best_n}/{len(pending_ranges)} 段，其余时段可能少约"))
+                if existing_seats and existing_seats != {best}:
+                    self.log("⚠️ 严格同座：目标日已有预约不在选定座位 "
+                             + "、".join(sorted(existing_seats))
+                             + "，最终无法全部同座")
+                return
             if best_n <= 0:
                 self.log("⚠️ 同一座位模式：待约时段的候选座位都被占用，按普通候选顺序尝试")
                 self.q.put(("notify", "同一座位模式：候选座位都被占用，将按普通顺序尝试"))

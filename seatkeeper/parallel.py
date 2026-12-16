@@ -56,7 +56,8 @@ class ParallelEngine:
         n = len(segments)
         stagger = float(cfg.get("parallel_stagger", 1.2) or 0)
         rel_stagger = float(cfg.get("parallel_release_stagger", 0.2) or 0)
-        same_seat = bool(cfg.get("same_seat"))
+        same_seat = (bool(cfg.get("same_seat"))
+                     or str(cfg.get("same_seat_mode") or "off").lower() != "off")
         self.status("running", f"4 路并行准备（{n} 个浏览器）")
         self.log(f"🧵 并行模式：{n} 个时段 / {n} 个浏览器，"
                  f"滑块间隔 {stagger:.1f}s，提交间隔 {rel_stagger:.1f}s")
