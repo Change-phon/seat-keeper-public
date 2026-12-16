@@ -9,7 +9,7 @@ import threading
 import time
 import tkinter as tk
 from tkinter import messagebox, ttk
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from . import __version__, core, grab, parallel, power, seatmap, shortcut, startup, theme, tray, update
 
@@ -221,7 +221,7 @@ class App(tk.Tk):
             row=2, column=1, columnspan=3, sticky="w", padx=(6, 0))
 
         # 时段
-        seg = self._section(root, " 时间段（单次最长 4 小时，勾选即自动逐段预约） ", 8)
+        seg = self._section(root, " 时间段（最多 4 段，单次最长 4 小时，勾选即自动逐段预约） ", 8)
         seg.pack(fill="x", pady=(8, 0))
         self.seg_rows: List[Dict[str, Any]] = []
         defaults = self.cfg.get("segments", [])
@@ -364,6 +364,13 @@ class App(tk.Tk):
             pass
         self.q.put(("log", msg))
 
+    def _notify(self, text: str) -> None:
+        try:
+            if self.tray_ok:
+                self.tray.notify(str(text))
+        except Exception:
+            pass
+
     def _drain(self) -> None:
         try:
             while True:
@@ -407,6 +414,8 @@ class App(tk.Tk):
                         self._start()
                     elif payload == "quit":
                         self._quit()
+                elif kind == "notify":
+                    self._notify(str(payload))
                 elif kind == "update_available":
                     rel, auto = payload
                     if auto:
@@ -549,6 +558,8 @@ class App(tk.Tk):
                 if s and e:
                     segments.append({"start": s, "end": e})
         seats = [x.strip() for x in self.var_seats.get().replace("，", ",").split(",") if x.strip()]
+        if len(segments) > 4:
+            raise ValueError("最多只能预约 4 个时间段")
         room_label = self.cmb_room.get().strip()
         return {
             "phone": self.var_phone.get().strip(),
@@ -632,12 +643,14 @@ class App(tk.Tk):
 
     def _toggle_cancel_today(self) -> None:
         if self.var_cancel_today.get():
+            release_hm = (self.var_release.get().strip() or "20:00:00")[:5]
             ok = messagebox.askyesno(
                 "预约前释放当天预约",
-                "开启后，每次开始抢座前（放号前约 10 秒）会取消【当天】所有未结束的预约，\n"
-                "释放当天名额，然后再预约目标日期。\n\n"
-                "取消后这些当天座位可能被其他人约走；\n"
-                "已结束/已失效的当天预约无法取消，会自动跳过。\n\n"
+                f"开启后，每次开始抢座前（放号前约 10 秒）会释放【当天】包含 {release_hm} 及以后的预约：\n"
+                "• 未签到：取消预约；\n"
+                "• 已签到 / 暂离 / 被监督：先签退，释放座位；\n"
+                "• 当天更早结束的预约不会处理。\n\n"
+                "当天这些座位可能被其他人约走，已签到座位会被提前签退。\n\n"
                 "确认开启？")
             if not ok:
                 self.var_cancel_today.set(False)
@@ -949,6 +962,7 @@ class App(tk.Tk):
             self._schedule_permanent()
 
     def _save(self, silent: bool = False) -> None:
+        old_segments = self.cfg.get("segments")
         try:
             cfg = self._collect()
         except Exception as e:                  # noqa: BLE001
@@ -967,6 +981,8 @@ class App(tk.Tk):
             self.logged_in = False
         if not silent:
             self.log("配置已保存")
+        if cfg.get("segments") != old_segments:
+            self._show_segment_reminder(cfg)
 
     def _do_login(self) -> None:
         if self._logging_in:
@@ -1094,6 +1110,8 @@ class App(tk.Tk):
         rel_label = time.strftime("%m-%d %H:%M", time.localtime(rel_ts))
         self.var_target.set(f"预约目标：{target_day}（放号时刻 {rel_label}）")
         self.log(f"预约目标 {target_day}；放号时刻 {rel_label}（浏览器里显示今天，提交时自动切成目标日）")
+        if not cfg.get("dry_run"):
+            self._preflight_conflicts(cfg, target_day)
         self._schedule_cancel_today(cfg)
         self.btn_start.configure(state="disabled")
         self.btn_stop.configure(state="normal")
@@ -1126,48 +1144,262 @@ class App(tk.Tk):
 
     def _cancel_today(self, cfg: Dict[str, Any]) -> None:
         try:
-            offset = self.client.server_offset
-            today = time.strftime("%Y-%m-%d", time.localtime(time.time() + offset))
             rows = self.client.my_reserves()
-            today_rows = []
-            for r in rows:
-                try:
-                    st = int(r.get("startTime") or 0)
-                    if time.strftime("%Y-%m-%d", time.localtime(st / 1000)) == today:
-                        today_rows.append(r)
-                except Exception:
-                    continue
-            if not today_rows:
-                self.log(f"预约前释放：当天（{today}）没有预约")
+            today, _cutoff, targets = self._today_release_rows(cfg, rows)
+            release_hm = self._release_hm(cfg)
+            if not targets:
+                self.log(f"预约前释放：当天 {release_hm} 及以后没有需要释放的预约（{today}）")
                 return
-            done = 0
+            cancelled = 0
+            signed = 0
             skipped = 0
-            for r in today_rows:
-                seat = core.norm_seat(r.get("seatNum") or "")
-                st = int(r.get("startTime") or 0)
-                et = int(r.get("endTime") or 0)
-                span = (f"{time.strftime('%H:%M', time.localtime(st / 1000))}-"
-                        f"{time.strftime('%H:%M', time.localtime(et / 1000))}")
+            failed = 0
+            for r in targets:
                 status = r.get("status")
-                if status not in (0, 1, 3):
+                label = self._row_label(r)
+                st_text = self._status_label(status)
+                if status in (1, 3, 5):
+                    self.log(f"预约前释放：签退当天 {label}（{st_text}，释放座位）")
+                    try:
+                        res = self.client.signback(int(r.get("id")))
+                        ok = bool(res.get("success")) if isinstance(res, dict) else True
+                        if ok:
+                            signed += 1
+                            self.log(f"预约前释放：{label} 已签退，座位已释放")
+                        else:
+                            failed += 1
+                            self.log(f"预约前释放：{label} 签退失败："
+                                     f"{res.get('msg') if isinstance(res, dict) else res}")
+                    except Exception as e:          # noqa: BLE001
+                        failed += 1
+                        self.log(f"预约前释放：签退 {label} 失败：{e}")
+                elif status == 0:
+                    self.log(f"预约前释放：取消当天 {label}（待签到，释放座位）")
+                    try:
+                        res = self.client.cancel(int(r.get("id")))
+                        ok = bool(res.get("success")) if isinstance(res, dict) else True
+                        if ok:
+                            cancelled += 1
+                            self.log(f"预约前释放：{label} 已取消，座位已释放")
+                        else:
+                            failed += 1
+                            self.log(f"预约前释放：{label} 取消失败："
+                                     f"{res.get('msg') if isinstance(res, dict) else res}")
+                    except Exception as e:          # noqa: BLE001
+                        failed += 1
+                        self.log(f"预约前释放：取消 {label} 失败：{e}")
+                else:
                     skipped += 1
-                    self.log(f"预约前释放：当天 {seat} {span} 状态 {status}，跳过")
-                    continue
-                self.log(f"预约前释放：取消当天 {seat} {span}")
-                try:
-                    res = self.client.cancel(int(r.get("id")))
-                    ok = bool(res.get("success")) if isinstance(res, dict) else True
-                    if ok:
-                        done += 1
-                        self.log(f"预约前释放：{seat} {span} 已取消")
-                    else:
-                        self.log(f"预约前释放：{seat} {span} 取消失败："
-                                 f"{res.get('msg') if isinstance(res, dict) else res}")
-                except Exception as e:          # noqa: BLE001
-                    self.log(f"预约前释放：取消 {seat} {span} 失败：{e}")
-            self.log(f"预约前释放完成：取消 {done} 个，跳过 {skipped} 个")
+                    self.log(f"预约前释放：{label} 状态 {status}（{st_text}），跳过")
+            self.log(f"预约前释放完成：签退 {signed} 个，取消 {cancelled} 个，"
+                     f"跳过 {skipped} 个，失败 {failed} 个")
+            # 再查一遍，确认当天名额真的释放了；签退/取消失败会直接影响次日可预约数量
+            try:
+                rows2 = self.client.my_reserves()
+                _today, _cutoff, remain = self._today_release_rows(cfg, rows2)
+                if remain:
+                    labels = "、".join(self._row_label(r) for r in remain)
+                    self.log(f"⚠️ 当天 {release_hm} 及以后仍有预约未释放：{labels}；"
+                             "次日能预约的数量可能不够")
+                    self.q.put(("notify", f"当天 {release_hm} 及以后仍有预约未释放，可能少约时段"))
+                else:
+                    self.log(f"预约前释放：当天 {release_hm} 及以后占用已清空")
+            except Exception as e:              # noqa: BLE001
+                self.log(f"预约前释放：复核失败：{e}")
         except Exception as e:                  # noqa: BLE001
             self.log(f"预约前释放当天预约失败：{e}")
+
+    @staticmethod
+    def _active_reserve(r: Dict[str, Any]) -> bool:
+        return r.get("status") in (0, 1, 3, 5, 9)
+
+    @staticmethod
+    def _status_label(status: Any) -> str:
+        return {0: "待签到", 1: "使用中", 2: "已结束", 3: "暂离中", 5: "被监督中",
+                7: "已失效", 9: "待审核"}.get(status, str(status))
+
+    @staticmethod
+    def _date_of(r: Dict[str, Any]) -> str:
+        try:
+            return time.strftime("%Y-%m-%d", time.localtime(int(r.get("startTime") or 0) / 1000))
+        except Exception:
+            return ""
+
+    def _release_hm(self, cfg: Dict[str, Any]) -> str:
+        try:
+            return str(cfg.get("release_time") or "20:00:00")[:5]
+        except Exception:
+            return "20:00"
+
+    def _release_cutoff(self, cfg: Dict[str, Any]) -> float:
+        try:
+            h, m, s = (int(x) for x in str(cfg.get("release_time") or "20:00:00").split(":"))
+        except Exception:
+            h, m, s = 20, 0, 0
+        offset = float(getattr(self.client, "server_offset", 0.0) or 0.0)
+        lt = time.localtime(time.time() + offset)
+        return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, h, m, s, 0, 0, -1))
+
+    def _row_label(self, r: Dict[str, Any]) -> str:
+        try:
+            seat = core.norm_seat(r.get("seatNum") or "")
+            st = int(r.get("startTime") or 0) / 1000
+            et = int(r.get("endTime") or 0) / 1000
+            return (f"{seat} {time.strftime('%H:%M', time.localtime(st))}-"
+                    f"{time.strftime('%H:%M', time.localtime(et))}")
+        except Exception:
+            return str(r.get("seatNum") or "?")
+
+    def _today_release_rows(self, cfg: Dict[str, Any],
+                            rows: Optional[List[Dict[str, Any]]] = None) -> tuple:
+        if rows is None:
+            rows = self.client.my_reserves()
+        offset = float(getattr(self.client, "server_offset", 0.0) or 0.0)
+        today = time.strftime("%Y-%m-%d", time.localtime(time.time() + offset))
+        cutoff = self._release_cutoff(cfg)
+        cutoff_ms = cutoff * 1000.0
+        out = []
+        for r in rows:
+            if self._date_of(r) != today:
+                continue
+            try:
+                if int(r.get("endTime") or 0) > cutoff_ms and self._active_reserve(r):
+                    out.append(r)
+            except Exception:
+                continue
+        return today, cutoff, out
+
+    def _conflict_info(self, cfg: Dict[str, Any], rows: List[Dict[str, Any]],
+                       target_day: str) -> Dict[str, Any]:
+        target_rows = [r for r in rows
+                       if self._date_of(r) == target_day and self._active_reserve(r)]
+        segments = cfg.get("segments") or []
+        try:
+            y, mo, d = time.strptime(target_day, "%Y-%m-%d")[:3]
+        except Exception:
+            y = mo = d = 0
+        ranges = []
+        for seg in segments:
+            try:
+                sh, sm = (int(x) for x in str(seg.get("start") or "").split(":")[:2])
+                eh, em = (int(x) for x in str(seg.get("end") or "").split(":")[:2])
+                if not y:
+                    continue
+                start = time.mktime((y, mo, d, sh, sm, 0, 0, 0, -1)) * 1000.0
+                end = time.mktime((y, mo, d, eh, em, 0, 0, 0, -1)) * 1000.0
+                if end > start:
+                    ranges.append((seg, start, end))
+            except Exception:
+                continue
+        overlap_rows = []
+        for r in target_rows:
+            try:
+                st = float(int(r.get("startTime") or 0))
+                et = float(int(r.get("endTime") or 0))
+                if any(st < e and et > s for _seg, s, e in ranges):
+                    overlap_rows.append(r)
+            except Exception:
+                continue
+        new_segments = 0
+        for _seg, s, e in ranges:
+            if not any(int(r.get("startTime") or 0) < e and int(r.get("endTime") or 0) > s
+                       for r in target_rows):
+                new_segments += 1
+        return {
+            "target_rows": target_rows,
+            "overlap_rows": overlap_rows,
+            "new_segments": new_segments,
+            "projected": len(target_rows) + new_segments,
+            "segment_ranges": ranges,
+        }
+
+    def _show_segment_reminder(self, cfg: Dict[str, Any]) -> None:
+        # 尽量先登录，才能检查目标日已有预约；登录失败不影响保存
+        if not self.logged_in and not self._logging_in:
+            try:
+                res = self.client.login()
+                if res.get("ok"):
+                    self.logged_in = True
+                    self._login_ok = True
+                    self.lbl_login.configure(text="✓ 已登录", foreground=self.p["state_ok"])
+            except Exception:
+                pass
+        segments = cfg.get("segments") or []
+        seg_text = "、".join(f"{s.get('start')}-{s.get('end')}" for s in segments) or "（无）"
+        release_hm = self._release_hm(cfg)
+        lines = [
+            f"预约时间段已修改（最多 4 段）：{seg_text}",
+            "",
+            f"每天预约前（放号前约 10 秒）会释放当天包含 {release_hm} 及以后的预约（含已签到座位）：",
+            "• 未签到：取消；已签到 / 暂离 / 被监督：先签退，释放座位；",
+            "• 当天更早结束的预约不会处理。",
+        ]
+        offset = float(getattr(self.client, "server_offset", 0.0) or 0.0)
+        target_day = ""
+        try:
+            _rel_ts, target_day = grab.compute_target(
+                grab.server_now(offset), str(cfg.get("release_time") or "20:00:00"),
+                int(cfg.get("day_offset", 1)))
+            if self.logged_in:
+                rows = self.client.my_reserves()
+                _today, _cutoff, today_targets = self._today_release_rows(cfg, rows)
+                if today_targets:
+                    lines.append("")
+                    lines.append("当天会释放："
+                                 + "；".join(f"{self._row_label(r)}（{self._status_label(r.get('status'))}）"
+                                             for r in today_targets))
+                else:
+                    lines.append(f"当天 {release_hm} 及以后当前没有需要释放的预约。")
+                info = self._conflict_info(cfg, rows, target_day)
+                target_rows = info["target_rows"]
+                lines.append("")
+                if target_rows:
+                    lines.append(f"目标日 {target_day} 当前已有 {len(target_rows)} 个预约："
+                                 + "；".join(self._row_label(r) for r in target_rows))
+                else:
+                    lines.append(f"目标日 {target_day} 当前没有已有预约。")
+                if info["overlap_rows"]:
+                    lines.append("⚠️ 与所选时段冲突的已有预约："
+                                 + "；".join(self._row_label(r) for r in info["overlap_rows"])
+                                 + "。程序会跳过这些时段，不会自动取消目标日的已有座位。")
+                if info["projected"] > 4:
+                    lines.append(f"⚠️ 目标日已有 {len(target_rows)} 个预约，按当前时段新约后约 "
+                                 f"{info['projected']} 个，超过 4 次上限，可能只能约到部分时段。")
+            else:
+                lines.append("")
+                lines.append("尚未登录，无法检查目标日已有预约；开始抢座时会自动跳过已有预约。")
+        except Exception as e:                  # noqa: BLE001
+            lines.append("")
+            lines.append(f"（无法检查目标日已有预约：{e}）")
+        lines.append("")
+        if target_day:
+            lines.append(f"本提醒不会修改预约；如需换掉目标日 {target_day} 已有预约的座位，"
+                         "请先在「我的预约」里取消/签退。")
+        messagebox.showwarning("时间段已修改", "\n".join(lines))
+
+    def _preflight_conflicts(self, cfg: Dict[str, Any], target_day: str) -> None:
+        if not self.logged_in:
+            return
+        try:
+            rows = self.client.my_reserves()
+            _today, _cutoff, today_targets = self._today_release_rows(cfg, rows)
+            release_hm = self._release_hm(cfg)
+            if today_targets:
+                self.log(f"🕒 今天 {release_hm} 及以后将由程序释放："
+                         + "；".join(f"{self._row_label(r)}（{self._status_label(r.get('status'))}）"
+                                     for r in today_targets))
+            info = self._conflict_info(cfg, rows, target_day)
+            if info["overlap_rows"]:
+                self.log("⚠️ 目标日已有预约与配置时段重叠："
+                         + "；".join(self._row_label(r) for r in info["overlap_rows"])
+                         + "；这些时段会跳过，不会重复预约")
+                self.q.put(("notify", "目标日已有预约与配置时段重叠，部分时段会跳过"))
+            if info["projected"] > 4:
+                self.log(f"⚠️ 目标日已有 {len(info['target_rows'])} 个预约，按当前时段新约后约 "
+                         f"{info['projected']} 个，可能超过 4 次上限")
+                self.q.put(("notify", "目标日预约数量可能超过 4 次上限"))
+        except Exception as e:                  # noqa: BLE001
+            self.log(f"预约前冲突检查失败：{e}")
 
     def _stop(self) -> None:
         if self._cancel_today_timer is not None:
@@ -1260,27 +1492,43 @@ class App(tk.Tk):
             tv.column(c, width=w, anchor="w")
         tv.pack(fill="both", expand=True, padx=10, pady=10)
         for it in data:
-            st = {0: "待签到", 1: "使用中", 2: "已结束", 3: "待签到",
-                  5: "已违约", 7: "已失效"}.get(it.get("status"), str(it.get("status")))
+            st = {0: "待签到", 1: "使用中", 2: "已结束", 3: "暂离中", 5: "被监督中",
+                  7: "已失效", 9: "待审核"}.get(it.get("status"), str(it.get("status")))
             tv.insert("", "end", iid=str(it.get("id")), values=(
                 it.get("seatNum"),
                 it.get("roomName") or it.get("thirdLevelName") or it.get("secondLevelName") or it.get("roomId"),
                 f'{core.fmt_ts(it.get("startTime", 0))} - {core.fmt_ts(it.get("endTime", 0))}', st))
+        by_id = {str(it.get("id")): it for it in data}
 
         def do_cancel():
             sel = tv.selection()
             if not sel:
                 return
-            if not messagebox.askyesno("确认", f"取消选中的 {len(sel)} 个预约？"):
+            needs_signback = any(by_id.get(str(i), {}).get("status") in (1, 3, 5) for i in sel)
+            msg = (f"选中的 {len(sel)} 个预约中，已签到 / 暂离 / 被监督的会先签退释放座位，"
+                   "其余会取消。\n\n确认继续？" if needs_signback
+                   else f"取消选中的 {len(sel)} 个预约？")
+            if not messagebox.askyesno("确认", msg):
                 return
 
             def work():
                 for iid in sel:
                     try:
-                        res = self.client.cancel(int(iid))
-                        self.q.put(("log", f"取消 {iid}：{res.get('msg') or res}"))
+                        it = by_id.get(str(iid), {})
+                        status = it.get("status")
+                        label = self._row_label(it)
+                        if status in (1, 3, 5):
+                            res = self.client.signback(int(iid))
+                            action = "签退"
+                        elif status == 0:
+                            res = self.client.cancel(int(iid))
+                            action = "取消"
+                        else:
+                            self.q.put(("log", f"{label} 状态 {status}，不处理"))
+                            continue
+                        self.q.put(("log", f"{action} {label}：{res.get('msg') or res}"))
                     except Exception as e:      # noqa: BLE001
-                        self.q.put(("log", f"取消失败 {iid}：{e}"))
+                        self.q.put(("log", f"处理失败 {iid}：{e}"))
                 win.after(0, win.destroy)
 
             threading.Thread(target=work, daemon=True).start()
@@ -1288,7 +1536,7 @@ class App(tk.Tk):
         if not data:
             ttk.Label(win, text="暂无预约记录", foreground=self.p["muted"],
                       background=self.p["bg"]).pack(pady=(0, 4))
-        ttk.Button(win, text="取消选中预约", command=do_cancel).pack(pady=(0, 10))
+        ttk.Button(win, text="取消 / 签退选中预约", command=do_cancel).pack(pady=(0, 10))
 
     # ------------------------------------------------------------------ 关闭
     def _on_close(self) -> None:

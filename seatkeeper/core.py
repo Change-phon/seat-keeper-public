@@ -254,6 +254,12 @@ class ChaoxingClient:
                         data={"id": reserve_id}, timeout=20)
         return r.json()
 
+    def signback(self, reserve_id: int) -> Dict[str, Any]:
+        """签退/退座：已签到、暂离或被监督的预约要先签退，座位才会释放。"""
+        r = self.s.post(f"{BASE}/data/apps/seatengine/signback",
+                        data={"id": reserve_id}, timeout=20)
+        return r.json()
+
     # ---------------------------------------------------------------- 工具
     def now(self) -> float:
         """服务器时间戳（秒）。"""
