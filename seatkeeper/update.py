@@ -64,6 +64,16 @@ def is_newer(latest: str, current: str) -> bool:
     return version_tuple(latest) > version_tuple(current)
 
 
+def release_notes(release: Dict[str, Any], limit: int = 1600) -> str:
+    """把 Release 正文转成弹窗/日志可显示的更新说明。"""
+    text = str(release.get("notes") or "").strip()
+    if not text:
+        return "（该版本没有填写更新说明）"
+    if len(text) > limit:
+        text = text[:limit].rstrip() + "\n…"
+    return text
+
+
 def _safe_extract(zip_path: Path, dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path) as zf:

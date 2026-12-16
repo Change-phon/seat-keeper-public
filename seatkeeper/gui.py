@@ -430,11 +430,15 @@ class App(tk.Tk):
                     self._notify(str(payload))
                 elif kind == "update_available":
                     rel, auto = payload
+                    notes = update.release_notes(rel)
                     if auto:
+                        self.log(f"发现新版本 v{rel['version']}，正在自动更新。\n"
+                                 f"更新内容：\n{notes}")
                         self._begin_update(rel, True)
                     elif messagebox.askyesno(
                             "发现更新",
                             f"发现新版本 v{rel['version']}（当前 {__version__}）。\n\n"
+                            f"更新内容：\n{notes}\n\n"
                             "是否立即更新？\n"
                             "更新会下载新代码、自动重启；\n"
                             "data/config.json 和浏览器登录态会保留。"):
