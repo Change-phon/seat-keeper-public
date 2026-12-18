@@ -8,12 +8,14 @@ import queue
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from tkinter import messagebox, ttk
 from typing import Any, Dict, List, Optional
 
-from . import __version__, core, grab, parallel, power, seatmap, shortcut, startup, theme, tray, update
+from . import __version__, client_log, core, grab, parallel, power, seatmap, shortcut, startup, theme, tray, update
 
 APP_TITLE = "学习通抢座助手"
+ISSUES_URL = "https://github.com/Change-phon/seat-keeper-public/issues"
 
 
 class App(tk.Tk):
@@ -41,6 +43,7 @@ class App(tk.Tk):
         self._cancel_today_timer = None
         self._updating = False
         self._auto_ran_today = ""
+        self._stop_requested = False
         self.seatmap_win = None
         self._open_map_after_login = False
         self._open_reserves_after_login = False
@@ -420,6 +423,7 @@ class App(tk.Tk):
                     self.target_ts = 0.0
                     if self.var_permanent.get():
                         self._schedule_permanent()
+                    self._maybe_remind_failed_run()
                 elif kind == "tray":
                     if payload == "show":
                         self._show_window()
@@ -876,7 +880,7 @@ class App(tk.Tk):
         release = self._release_ts_today()
         now = time.time() + self.client.server_offset
         lead = float(self.cfg.get("lead_seconds", 90))
-        early = 180.0 if self.cfg.get("parallel") else max(120.0, lead + 30.0)
+        early = max(60.0, lead) if self.cfg.get("parallel") else max(120.0, lead + 30.0)
         start = release - early
         if now >= release:
             today = time.strftime("%Y-%m-%d", time.localtime(now))
@@ -1079,6 +1083,7 @@ class App(tk.Tk):
     def _start(self, auto: bool = False) -> None:
         if self.worker and self.worker.is_alive():
             return
+        self._stop_requested = False
         if not auto:
             self._save(silent=True)
         cfg = dict(self.cfg)
@@ -1162,6 +1167,62 @@ class App(tk.Tk):
     def _run_engine(self, engine: grab.GrabEngine) -> None:
         engine.run()
         self.q.put(("engine_done", None))
+
+    def _missing_segments(self) -> Optional[tuple]:
+        eng = self.engine
+        if eng is None or self._stop_requested:
+            return None
+        cfg = getattr(eng, "cfg", {}) or {}
+        if cfg.get("dry_run"):
+            return None
+        segments = cfg.get("segments") or []
+        if not segments:
+            return None
+        expected = {(str(s.get("start")), str(s.get("end"))) for s in segments}
+        results = getattr(eng, "results", []) or []
+        got = set()
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            seg = item.get("segment") or {}
+            key = (str(seg.get("start")), str(seg.get("end")))
+            if key in expected:
+                got.add(key)
+        if not got and len(results) >= len(expected):
+            return None
+        missing = len(expected - got)
+        if missing <= 0:
+            return None
+        return missing, len(expected) - missing, len(expected)
+
+    def _maybe_remind_failed_run(self) -> None:
+        info = self._missing_segments()
+        if not info:
+            return
+        missing, success, total = info
+        log_path = client_log.current_issue_log()
+        if log_path is None:
+            log_path = os.path.join(core.DATA_DIR, "run.log")
+        self.log(f"⚠️ 未抢到全部时段：成功 {success}/{total}，还差 {missing} 段")
+        self.log(f"反馈日志：{log_path}")
+        try:
+            if self.state() in ("withdrawn", "iconic"):
+                self._show_window()
+        except Exception:
+            pass
+        title = "本次没抢到" if success == 0 else "部分时段没抢到"
+        text = (
+            f"本次预约未全部成功：成功 {success}/{total}，还差 {missing} 段。\n\n"
+            f"请把日志上传到 GitHub Issues：\n{ISSUES_URL}\n\n"
+            f"日志文件：\n{log_path}\n\n"
+            "上传前请打码或删除手机号、密码、Cookie、自习室、座位等个人信息。\n\n"
+            "是否现在打开 Issues 页面？"
+        )
+        try:
+            if messagebox.askyesno(title, text):
+                webbrowser.open(ISSUES_URL)
+        except Exception:
+            pass
 
     def _schedule_cancel_today(self, cfg: Dict[str, Any]) -> None:
         if self._cancel_today_timer is not None:
@@ -1564,6 +1625,7 @@ class App(tk.Tk):
             self.log(f"同一座位模式检查失败，按普通候选顺序：{e}")
 
     def _stop(self) -> None:
+        self._stop_requested = True
         if self._cancel_today_timer is not None:
             self._cancel_today_timer.cancel()
             self._cancel_today_timer = None
@@ -1711,5 +1773,9 @@ class App(tk.Tk):
 
 
 def main(minimized: bool = False) -> None:
+    try:
+        client_log.install()
+    except Exception:
+        pass
     app = App(start_minimized=minimized)
     app.mainloop()

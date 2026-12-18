@@ -31,7 +31,7 @@ assignees: ""
 ### 日志 / 截图
 
 请先打码，不要上传手机号、密码、Cookie、预约记录截图。  
-日志可以在 `data/run.log` 里找到。
+日志在 `data/logs/run-时间-pid/issue.log`；`data/logs/latest.txt` 指向最新目录，也可以附同一目录下的 `run.log`。
 
 ```text
 粘贴打码后的日志
