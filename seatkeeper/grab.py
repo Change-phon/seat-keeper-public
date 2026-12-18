@@ -30,12 +30,13 @@ def server_now(offset: float) -> float:
     return time.time() + offset
 
 
-def compute_target(now: float, release: str, day_offset: int = 1) -> tuple[float, str]:
+def compute_target(now: float, release: str, day_offset: int = 1,
+                   allow_past: bool = False) -> tuple[float, str]:
     """返回 (放号时间戳, 目标日期 YYYY-MM-DD)。"""
     h, m, s = (int(x) for x in release.split(":"))
     lt = time.localtime(now)
     rel = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, h, m, s, 0, 0, -1))
-    if now > rel + 60:          # 今天的放号点已过
+    if (not allow_past) and now > rel + 60:          # 今天的放号点已过
         rel += 86400
     target = time.strftime("%Y-%m-%d", time.localtime(rel + 86400 * day_offset))
     return rel, target
@@ -565,7 +566,8 @@ class GrabEngine:
         self._state("waiting", "计算放号时间")
         self.target_ts, self.target_day = compute_target(
             server_now(self.offset), cfg.get("release_time", "20:00:00"),
-            int(cfg.get("day_offset", 1)))
+            int(cfg.get("day_offset", 1)),
+            allow_past=bool(cfg.get("allow_past")))
         self.log(f"🎯 目标：{self.target_day}  {cfg['room_name']}  "
                  f"座位 {','.join(cfg['seats'])}")
         self.log(f"⏰ 放号时刻：{time.strftime('%Y-%m-%d %H:%M:%S',

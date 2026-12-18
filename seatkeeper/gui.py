@@ -40,6 +40,7 @@ class App(tk.Tk):
         self.next_run_ts: float = 0.0
         self._cancel_today_timer = None
         self._updating = False
+        self._auto_ran_today = ""
         self.seatmap_win = None
         self._open_map_after_login = False
         self._open_reserves_after_login = False
@@ -877,11 +878,14 @@ class App(tk.Tk):
         lead = float(self.cfg.get("lead_seconds", 90))
         early = 180.0 if self.cfg.get("parallel") else max(120.0, lead + 30.0)
         start = release - early
-        if start <= now < release:
+        if now >= release:
+            today = time.strftime("%Y-%m-%d", time.localtime(now))
+            if self._auto_ran_today == today:
+                return start + 86400.0
             return now + 2.0
-        if now < start:
-            return start
-        return start + 86400.0
+        if start <= now:
+            return now + 2.0
+        return start
 
     def _cancel_permanent_job(self) -> None:
         if self.permanent_job is not None:
@@ -966,14 +970,21 @@ class App(tk.Tk):
             return
         release = self._release_ts_today()
         now = time.time() + self.client.server_offset
-        if now >= release:
-            self.log("⏰ 已错过今天的放号时间，改为明天")
+        today = time.strftime("%Y-%m-%d", time.localtime(now))
+        late = now >= release
+        if late and self._auto_ran_today == today:
+            self.log("⏰ 今天已经自动运行过，等待下一个放号日")
             self._schedule_permanent()
             return
         if self.worker is not None and self.worker.is_alive():
             self.log("⏰ 已有任务在运行，跳过本次自动启动")
             return
-        self.log("⏰ 永久运行：到点，开始自动抢座")
+        self._auto_ran_today = today
+        if late:
+            self.log(f"⏰ 已过放号时间 {max(0, int(now - release))} 秒："
+                     "立即开始补约，不再等待")
+        else:
+            self.log("⏰ 永久运行：到点，开始自动抢座")
         try:
             self._start(auto=True)
         except Exception as e:                  # noqa: BLE001
@@ -1112,12 +1123,22 @@ class App(tk.Tk):
         except Exception as e:                  # noqa: BLE001
             self.log(f"同步服务器时间失败（按本地时间）：{e}")
         offset = self.client.server_offset
-        rel_ts, target_day = grab.compute_target(grab.server_now(offset),
-                                                 cfg["release_time"], cfg["day_offset"])
+        cfg["allow_past"] = True
+        now_s = grab.server_now(offset)
+        rel_ts, target_day = grab.compute_target(now_s, cfg["release_time"],
+                                                 cfg["day_offset"], allow_past=True)
         self.target_ts = rel_ts - offset        # 转成本地时间
         rel_label = time.strftime("%m-%d %H:%M", time.localtime(rel_ts))
         self.var_target.set(f"预约目标：{target_day}（放号时刻 {rel_label}）")
         self.log(f"预约目标 {target_day}；放号时刻 {rel_label}（浏览器里显示今天，提交时自动切成目标日）")
+        left = rel_ts - now_s
+        lead = float(cfg.get("lead_seconds", 90) or 0)
+        if left <= 0:
+            self.log(f"⏰ 已过放号时间约 {max(0, int(round(-left)))} 秒："
+                     "不再等待，立即开始抢")
+        elif left <= lead:
+            self.log(f"⏱ 距放号仅约 {max(1, int(round(left)))} 秒："
+                     "不再等提前启动，按倒计时直接准备")
         if not cfg.get("dry_run"):
             self._preflight_conflicts(cfg, target_day)
             self._choose_same_seat(cfg, target_day)
@@ -1153,7 +1174,11 @@ class App(tk.Tk):
             return
         cancel_at = self.target_ts - 10.0
         delay = max(0.0, cancel_at - time.time())
-        self.log(f"⏱ 预约前释放：将在放号前约 {max(0, int(cancel_at - time.time()))} 秒取消当天预约")
+        if self.target_ts <= time.time():
+            self.log(f"⏱ 已过放号时间：先释放当天 {self._release_hm(cfg)} 及以后占用，再立即开始")
+        else:
+            self.log(f"⏱ 预约前释放：将在放号前约 "
+                     f"{max(0, int(cancel_at - time.time()))} 秒取消当天预约")
         if delay <= 1.0:
             self._cancel_today(cfg)
             return
@@ -1359,7 +1384,7 @@ class App(tk.Tk):
         try:
             _rel_ts, target_day = grab.compute_target(
                 grab.server_now(offset), str(cfg.get("release_time") or "20:00:00"),
-                int(cfg.get("day_offset", 1)))
+                int(cfg.get("day_offset", 1)), allow_past=True)
             if self.logged_in:
                 rows = self.client.my_reserves()
                 _today, _cutoff, today_targets = self._today_release_rows(cfg, rows)
